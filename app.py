@@ -6,6 +6,8 @@ from modules import chatbot, doc_processor, image_processor, video_processor, no
 
 st.set_page_config(page_title="Unified AI Multi-modal Chatbot", layout="wide")
 st.title("📚 Unified AI Multi-modal Chatbot ")
+if not os.getenv("GOOGLE_API_KEY"):
+    st.warning("Gemini API key not found — UI preview only. Add GOOGLE_API_KEY to a .env file to enable AI answers.")
 
 username = st.sidebar.text_input("Enter your name", value="Guest")
 
