@@ -3,15 +3,13 @@
 from PIL import Image, UnidentifiedImageError
 import requests
 from io import BytesIO
-from google.generativeai import GenerativeModel
 
-from modules.config import GEMINI_MODEL, MISSING_KEY_MESSAGE, get_google_api_key, safe_generate_text
+from modules.config import MISSING_KEY_MESSAGE, generate_text, get_google_api_key
 
 def describe_image(image):
     if not get_google_api_key():
         return MISSING_KEY_MESSAGE
-    model = GenerativeModel(GEMINI_MODEL)
-    return safe_generate_text(model, ["Describe this image in detail", image])
+    return generate_text(["Describe this image in detail", image])
 def load_image_from_url(url):
     try:
         response = requests.get(url)

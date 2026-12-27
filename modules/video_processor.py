@@ -3,8 +3,6 @@ import cv2
 import tempfile
 from pytube import YouTube
 from youtube_transcript_api import YouTubeTranscriptApi
-from google.generativeai import GenerativeModel
-import google.generativeai as genai
 from youtube_transcript_api import YouTubeTranscriptApi, TranscriptsDisabled, NoTranscriptFound
 from youtube_transcript_api.formatters import TextFormatter
 
@@ -13,10 +11,7 @@ from PIL import Image
 from typing import List
 
 # Configure Gemini API
-from modules.config import GEMINI_MODEL, MISSING_KEY_MESSAGE, get_google_api_key, safe_generate_text
-
-genai.configure(api_key=get_google_api_key())
-model = GenerativeModel(GEMINI_MODEL)
+from modules.config import MISSING_KEY_MESSAGE, generate_text, get_google_api_key
 
 def extract_youtube_video_id(url: str) -> str:
     if "watch?v=" in url:
@@ -52,7 +47,7 @@ def summarize_transcript_with_gemini(transcript: str) -> str:
     if not get_google_api_key():
         return MISSING_KEY_MESSAGE
     prompt = f"Summarize the following YouTube transcript for educational purposes:\n\n{transcript}"
-    return safe_generate_text(model, prompt)
+    return generate_text(prompt)
 
 def extract_frames_from_video(file, frame_rate=1) -> List[Image.Image]:
     frames = []

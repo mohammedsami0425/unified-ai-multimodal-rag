@@ -1,6 +1,6 @@
 # Unified AI Multi-modal Chatbot
 
-A Streamlit application that lets you chat with content in many formats — **PDF, DOCX and CSV documents, images, and YouTube videos** — powered by Google's **Gemini 2.5 Flash**, with multilingual translation, downloadable AI notes, and per-user chat history.
+A Streamlit application that lets you chat with content in many formats — **PDF, DOCX and CSV documents, images, and YouTube videos** — powered by Google's **Gemini Flash** models (resolved at runtime from the models your API key can access, with automatic fallback), with multilingual translation, downloadable AI notes, and per-user chat history.
 
 Built as a B.Tech major project at ACE Engineering College (CSE – Data Science) and published in the *World Journal of Advanced Engineering Technology and Sciences* (2025).
 
@@ -21,7 +21,7 @@ flowchart LR
     UI --> DOC[doc_processor<br/>PDF/DOCX/CSV loaders]
     UI --> IMG[image_processor<br/>Pillow + Gemini Vision]
     UI --> VID[video_processor<br/>YouTube transcript API]
-    DOC --> BOT[chatbot<br/>Gemini 2.5 Flash]
+    DOC --> BOT[chatbot<br/>Gemini Flash]
     IMG --> BOT
     VID --> BOT
     BOT --> UI
@@ -34,7 +34,7 @@ flowchart LR
 | Layer | Technology |
 |---|---|
 | UI | Streamlit |
-| LLM / Vision | Google Gemini 2.5 Flash (`google-generativeai`) |
+| LLM / Vision | Google Gemini Flash, runtime-discovered with fallback (`google-generativeai`) |
 | Document loading | LangChain Community loaders (PyPDF, CSV, Docx2txt) |
 | Video | youtube-transcript-api, pytube, OpenCV (frame extraction) |
 | Images | Pillow, requests |
