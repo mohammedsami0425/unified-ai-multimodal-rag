@@ -1,6 +1,7 @@
 """Mock tests for runtime Gemini model discovery + fallback. No real key."""
 import os
 import sys
+import time
 from types import SimpleNamespace
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -14,14 +15,19 @@ class NotFound(Exception):
 
 
 class FakeModel:
-    def __init__(self, name, behaviour, calls):
+    def __init__(self, name, behaviour, calls, request_options_log=None):
         self.name = name
         self.behaviour = behaviour
         self.calls = calls
+        self.request_options_log = request_options_log
 
-    def generate_content(self, content):
+    def generate_content(self, content, request_options=None):
         self.calls.append(self.name)
+        if self.request_options_log is not None:
+            self.request_options_log.append(request_options)
         outcome = self.behaviour.get(self.name, "ok")
+        if outcome == "hang":
+            time.sleep(2)
         if outcome == "notfound":
             raise NotFound(f"404 models/{self.name} is not found")
         if isinstance(outcome, Exception):
@@ -35,14 +41,19 @@ class FakeGenAI:
         self.behaviour = behaviour or {}
         self.list_error = list_error
         self.calls = []
+        self.request_options_log = []
+        self.list_request_options = None
         self.list_calls = 0
         self.configured_with = None
 
     def configure(self, api_key=None):
         self.configured_with = api_key
 
-    def list_models(self):
+    def list_models(self, request_options=None):
         self.list_calls += 1
+        self.list_request_options = request_options
+        if self.list_error == "hang":
+            time.sleep(2)
         if self.list_error:
             raise self.list_error
         return [
@@ -51,7 +62,7 @@ class FakeGenAI:
         ]
 
     def GenerativeModel(self, model_name=None):
-        return FakeModel(model_name, self.behaviour, self.calls)
+        return FakeModel(model_name, self.behaviour, self.calls, self.request_options_log)
 
 
 def setup_function():
@@ -133,3 +144,64 @@ def test_missing_key():
     finally:
         if old:
             os.environ["GOOGLE_API_KEY"] = old
+
+
+def _patch_timeouts(monkeypatch, discovery=None, generate=None, total=None):
+    if discovery is not None:
+        monkeypatch.setattr(config, "DISCOVERY_TIMEOUT_SECONDS", discovery)
+    if generate is not None:
+        monkeypatch.setattr(config, "GENERATE_TIMEOUT_SECONDS", generate)
+    if total is not None:
+        monkeypatch.setattr(config, "TOTAL_TIMEOUT_SECONDS", total)
+
+
+def test_discovery_timeout_falls_back_immediately(monkeypatch):
+    _patch_timeouts(monkeypatch, discovery=0.2)
+    fake = FakeGenAI(list_error="hang")
+    start = time.monotonic()
+    candidates = config.get_candidate_models(genai=fake)
+    elapsed = time.monotonic() - start
+    assert candidates == config.FALLBACK_MODELS
+    assert elapsed < 1.0  # did not wait for the hung listing
+    assert fake.list_request_options == {"timeout": 0.2}
+
+
+def test_generate_timeout_tries_next_candidate(monkeypatch):
+    _patch_timeouts(monkeypatch, generate=0.2, total=5.0)
+    fake = FakeGenAI(
+        list_error=RuntimeError("no listing"),
+        behaviour={"gemini-2.5-flash": "hang"},
+    )
+    start = time.monotonic()
+    result = config.generate_text("hi", genai=fake)
+    elapsed = time.monotonic() - start
+    assert result == "reply from gemini-2.0-flash"
+    assert fake.calls == ["gemini-2.5-flash", "gemini-2.0-flash"]
+    assert elapsed < 1.5
+    # SDK request timeout passed through, capped per attempt
+    assert fake.request_options_log[0] == {"timeout": 0.2}
+
+
+def test_all_candidates_hang_is_bounded_by_total_timeout(monkeypatch):
+    _patch_timeouts(monkeypatch, generate=0.2, total=0.5)
+    fake = FakeGenAI(
+        list_error=RuntimeError("no listing"),
+        behaviour={name: "hang" for name in config.FALLBACK_MODELS},
+    )
+    start = time.monotonic()
+    result = config.generate_text("hi", genai=fake)
+    elapsed = time.monotonic() - start
+    assert "timed out" in result
+    assert elapsed < 1.2  # bounded near the 0.5s total budget
+    assert len(fake.calls) <= config.MAX_CANDIDATES_PER_CALL
+
+
+def test_candidates_capped_per_call(monkeypatch):
+    listed = [(f"gemini-2.{i}-flash", ["generateContent"]) for i in range(9, 0, -1)]
+    fake = FakeGenAI(
+        listed=listed,
+        behaviour={name: "notfound" for name, _ in listed},
+    )
+    result = config.generate_text("hi", genai=fake)
+    assert "currently unavailable" in result
+    assert len(fake.calls) == config.MAX_CANDIDATES_PER_CALL == 4

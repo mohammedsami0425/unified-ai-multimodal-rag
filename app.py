@@ -19,7 +19,8 @@ with tab1:
         st.markdown(f"### 👋 Hey, {username}!")
     q = st.text_input("Ask anything (educational):")
     if q:
-        a = chatbot.get_gemini_reply(q)
+        with st.spinner("🤖 Thinking… contacting Gemini (first reply can take up to ~30s)"):
+            a = chatbot.get_gemini_reply(q)
         st.write(a)
         chat_history.save_chat(username, q, a)
 
@@ -31,12 +32,14 @@ with tab2:
         docs = doc_processor.process_documents(uploaded_docs)
         query = st.text_input("Ask about the uploaded documents:")
         if query:
-            ans = doc_processor.answer_query(docs, query)
+            with st.spinner("🤖 Reading your documents and drafting an answer…"):
+                ans = doc_processor.answer_query(docs, query)
             st.success(ans)
             chat_history.save_chat(username, query, ans)
             lang = st.selectbox("🌐 Translate answer", ["None", "Hindi","Telugu", "Spanish", "Korean", "French"], key="doc_trans")
             if lang != "None":
-                translated = chatbot.translate_text(ans, lang)
+                with st.spinner(f"🌐 Translating to {lang}…"):
+                    translated = chatbot.translate_text(ans, lang)
                 st.markdown(f"### 🔠 Translated Answer ({lang}):")
                 st.write(translated)
 
@@ -45,11 +48,13 @@ with tab2:
     if img_upload:
         image = Image.open(img_upload)
         st.image(image, caption="Uploaded Image", width=300)
-        desc = image_processor.describe_image(image)
+        with st.spinner("🖼️ Analysing image with Gemini…"):
+            desc = image_processor.describe_image(image)
         st.write(desc)
         lang = st.selectbox("🌐 Translate image description", ["None", "Hindi","Kannada","Malayalam","Tamil","Telugu"], key="img_trans1")
         if lang != "None":
-            translated = chatbot.translate_text(desc, lang)
+            with st.spinner(f"🌐 Translating to {lang}…"):
+                translated = chatbot.translate_text(desc, lang)
             st.markdown(f"### 🔠 Translated Description ({lang}):")
             st.write(translated)
 
@@ -57,11 +62,13 @@ with tab2:
     if img_url:
         image = image_processor.load_image_from_url(img_url)
         st.image(image, caption="Image from URL", width=300)
-        desc = image_processor.describe_image(image)
+        with st.spinner("🖼️ Analysing image with Gemini…"):
+            desc = image_processor.describe_image(image)
         st.write(desc)
         lang = st.selectbox("🌐 Translate image description", ["None", "Hindi","Kannada","Malayalam","Tamil", "Telugu"], key="img_trans2")
         if lang != "None":
-            translated = chatbot.translate_text(desc, lang)
+            with st.spinner(f"🌐 Translating to {lang}…"):
+                translated = chatbot.translate_text(desc, lang)
             st.markdown(f"### 🔠 Translated Description ({lang}):")
             st.write(translated)
 
@@ -80,7 +87,8 @@ with tab2:
             st.write(summary)
             lang = st.selectbox("🌐 Translate video summary", ["None", "Hindi","Kannada","Malayalam","Tamil", "Telugu"], key="vid_trans")
             if lang != "None":
-                translated = chatbot.translate_text(summary, lang)
+                with st.spinner(f"🌐 Translating to {lang}…"):
+                    translated = chatbot.translate_text(summary, lang)
                 st.markdown(f"### 🔠 Translated Summary ({lang}):")
                 st.write(translated)
 
@@ -88,7 +96,8 @@ with tab2:
             query = st.text_input("Ask a question about the video:")
             if query:
                 prompt = f"Answer this question based on the following transcript:\n\nTranscript: {transcript}\n\nQuestion: {query}"
-                answer = chatbot.get_gemini_reply(prompt)
+                with st.spinner("🤖 Answering from the transcript…"):
+                    answer = chatbot.get_gemini_reply(prompt)
                 st.write("🤖", answer)
 
         else:
@@ -98,7 +107,8 @@ with tab2:
 with tab3:
     text_input = st.text_area("Paste content to convert into notes:")
     if text_input:
-        summary = chatbot.get_gemini_reply(f"Make AI-generated notes for: {text_input}")
+        with st.spinner("📝 Generating your notes…"):
+            summary = chatbot.get_gemini_reply(f"Make AI-generated notes for: {text_input}")
         st.success(summary)
         st.session_state["notes"] = summary
 

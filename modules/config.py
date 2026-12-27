@@ -12,8 +12,11 @@ the choice. If listing fails, or a candidate returns NotFound, we walk
 a static fallback chain before giving up with a friendly error.
 """
 
+import inspect
 import os
 import re
+import threading
+import time
 
 from dotenv import load_dotenv
 
@@ -46,6 +49,16 @@ FALLBACK_MODELS = [
 # Kept for backwards compatibility / documentation.
 GEMINI_MODEL = FALLBACK_MODELS[0]
 
+# Hard bounds so a hung SDK call can never leave the UI spinning
+# indefinitely. Discovery gets a short budget and falls back at once on
+# timeout/failure; each generate attempt is capped, at most
+# MAX_CANDIDATES_PER_CALL models are tried, and the whole call
+# (discovery + attempts) is bounded by TOTAL_TIMEOUT_SECONDS.
+DISCOVERY_TIMEOUT_SECONDS = 8.0
+GENERATE_TIMEOUT_SECONDS = 25.0
+TOTAL_TIMEOUT_SECONDS = 55.0
+MAX_CANDIDATES_PER_CALL = 4
+
 MISSING_KEY_MESSAGE = (
     "⚠️ Gemini API key missing. Add GOOGLE_API_KEY to your .env file "
     "(local) or Streamlit Secrets (deployed) and restart the app."
@@ -73,6 +86,56 @@ def _is_not_found(exc):
     return "notfound" in name or "404" in text or "not found" in text
 
 
+def _accepts_request_options(func):
+    """True if ``func`` can take a ``request_options`` keyword."""
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+    if "request_options" in params:
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _call_with_timeout(func, timeout, description):
+    """Run ``func()`` in a daemon thread, giving up after ``timeout``.
+
+    The SDK's own request timeout is also passed where supported, but
+    this is the hard bound: even if the SDK retries or blocks in a way
+    its timeout does not interrupt, the caller unblocks on schedule
+    (the abandoned daemon thread cannot keep the UI waiting).
+    """
+    if timeout is None or timeout <= 0:
+        raise TimeoutError(f"{description} timed out")
+    result = {}
+
+    def runner():
+        try:
+            result["value"] = func()
+        except BaseException as exc:  # surfaced to caller below
+            result["error"] = exc
+
+    thread = threading.Thread(target=runner, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    if thread.is_alive():
+        raise TimeoutError(f"{description} timed out after {timeout:.0f}s")
+    if "error" in result:
+        raise result["error"]
+    return result.get("value")
+
+
+def _is_timeout(exc):
+    name = type(exc).__name__.lower()
+    text = str(exc).lower()
+    return (
+        isinstance(exc, TimeoutError)
+        or "deadlineexceeded" in name
+        or "timed out" in text
+        or "timeout" in text
+    )
+
+
 def _flash_sort_key(name):
     """Sort key preferring newest stable, non-lite Flash models first."""
     lowered = name.lower()
@@ -96,10 +159,24 @@ def _flash_sort_key(name):
     return (bucket, -version[0], -version[1], is_preview, is_lite, lowered)
 
 
-def _discover_models(genai):
-    """Return ordered generateContent-capable Gemini Flash model names."""
+def _list_models(genai, timeout):
+    """List models, passing the SDK request timeout if supported."""
+    if _accepts_request_options(genai.list_models):
+        return list(genai.list_models(request_options={"timeout": timeout}))
+    return list(genai.list_models())
+
+
+def _discover_models(genai, timeout=DISCOVERY_TIMEOUT_SECONDS):
+    """Return ordered generateContent-capable Gemini Flash model names.
+
+    Listing (including lazy pagination) runs under a hard timeout; on
+    timeout/failure the caller falls back to the static chain at once.
+    """
+    listed = _call_with_timeout(
+        lambda: _list_models(genai, timeout), timeout, "model discovery"
+    )
     discovered = []
-    for model in genai.list_models():
+    for model in listed:
         name = getattr(model, "name", "") or ""
         short = name.removeprefix("models/")
         methods = getattr(model, "supported_generation_methods", None) or []
@@ -114,22 +191,30 @@ def _discover_models(genai):
     return discovered
 
 
-def get_candidate_models(genai=None):
+def get_candidate_models(genai=None, deadline=None):
     """Ordered model candidates: discovered first, then fallbacks.
 
-    Discovery runs once per process and is cached. If listing fails or
-    finds nothing usable, the static fallback chain is used.
+    Discovery runs once per process and is cached. If listing fails,
+    times out, or finds nothing usable, the static fallback chain is
+    used immediately. ``deadline`` (monotonic) caps how long discovery
+    may spend so the caller's total budget is respected.
     """
     global _candidate_models
     if _candidate_models is not None:
         return list(_candidate_models)
 
+    timeout = DISCOVERY_TIMEOUT_SECONDS
+    if deadline is not None:
+        timeout = min(timeout, deadline - time.monotonic())
+
     candidates = []
     try:
+        if timeout <= 0:
+            raise TimeoutError("model discovery skipped: no time budget left")
         if genai is None:
             import google.generativeai as genai
         genai.configure(api_key=get_google_api_key())
-        candidates = _discover_models(genai)
+        candidates = _discover_models(genai, timeout=timeout)
     except Exception:
         candidates = []
 
@@ -170,13 +255,12 @@ def friendly_gemini_error(exc):
             "GOOGLE_API_KEY in your .env file (local) or Streamlit "
             "Secrets (deployed)."
         )
-    if (
-        "deadlineexceeded" in name
-        or "serviceunavailable" in name
-        or "503" in text
-        or "timed out" in text
-        or "timeout" in text
-    ):
+    if _is_timeout(exc):
+        return (
+            "⚠️ The AI service took too long to respond and the request "
+            "timed out. Please try again in a moment."
+        )
+    if "serviceunavailable" in name or "503" in text:
         return "⚠️ The AI service is temporarily unavailable. Please try again in a moment."
     if "invalidargument" in name or "400" in text:
         return (
@@ -186,13 +270,34 @@ def friendly_gemini_error(exc):
     return "⚠️ Something went wrong while contacting the AI service. Please try again."
 
 
+def _generate_once(genai, name, content, timeout):
+    """One generate attempt under a hard timeout; returns reply text."""
+    model = genai.GenerativeModel(model_name=name)
+
+    def call():
+        if _accepts_request_options(model.generate_content):
+            response = model.generate_content(
+                content, request_options={"timeout": timeout}
+            )
+        else:
+            response = model.generate_content(content)
+        return response.text.strip()
+
+    return _call_with_timeout(call, timeout, f"generate_content ({name})")
+
+
 def generate_text(content, genai=None):
     """Generate text, discovering/falling back across models as needed.
 
-    On NotFound for a candidate, the next candidate is tried
-    automatically. Other errors (quota, invalid key, ...) stop
-    immediately with a friendly message. The first model that answers
-    is cached and tried first on subsequent calls.
+    On NotFound (or a timeout with time still left) for a candidate,
+    the next candidate is tried automatically, up to
+    MAX_CANDIDATES_PER_CALL attempts. Other errors (quota, invalid
+    key, ...) stop immediately with a friendly message. The first
+    model that answers is cached and tried first on subsequent calls.
+
+    Every stage is time-bounded: discovery, each attempt, and the
+    whole call (TOTAL_TIMEOUT_SECONDS), so the UI can never spin
+    indefinitely on a hung SDK call.
     """
     global _resolved_model
     if not get_google_api_key():
@@ -201,20 +306,25 @@ def generate_text(content, genai=None):
         import google.generativeai as genai
     genai.configure(api_key=get_google_api_key())
 
-    candidates = get_candidate_models(genai=genai)
+    deadline = time.monotonic() + TOTAL_TIMEOUT_SECONDS
+    candidates = get_candidate_models(genai=genai, deadline=deadline)
     if _resolved_model and _resolved_model in candidates:
         candidates.remove(_resolved_model)
         candidates.insert(0, _resolved_model)
+    candidates = [c for c in candidates if c not in _failed_models]
+    candidates = candidates[:MAX_CANDIDATES_PER_CALL]
 
     last_exc = None
     for name in candidates:
-        if name in _failed_models:
-            continue
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            last_exc = TimeoutError("generate_text timed out")
+            break
+        timeout = min(GENERATE_TIMEOUT_SECONDS, remaining)
         try:
-            model = genai.GenerativeModel(model_name=name)
-            response = model.generate_content(content)
+            text = _generate_once(genai, name, content, timeout)
             _resolved_model = name
-            return response.text.strip()
+            return text
         except Exception as exc:
             last_exc = exc
             if _is_not_found(exc):
@@ -222,6 +332,12 @@ def generate_text(content, genai=None):
                 if _resolved_model == name:
                     _resolved_model = None
                 continue
+            if _is_timeout(exc):
+                # A hung/slow model: try the next candidate only if
+                # the total budget still leaves a meaningful window.
+                if deadline - time.monotonic() > 2.0:
+                    continue
+                break
             return friendly_gemini_error(exc)
     if last_exc is not None:
         return friendly_gemini_error(last_exc)
