@@ -235,3 +235,99 @@ def test_key_resolved_once_on_calling_thread(monkeypatch):
     assert config.generate_text("hi", genai=fake).startswith("reply from")
     assert len(calls) == 1
     assert fake.configured_with == "fake-test-key"
+
+
+class DeadlineExceeded(Exception):
+    pass
+
+
+class ServiceUnavailable(Exception):
+    pass
+
+
+def test_discovery_excludes_non_text_models_exact_live_names():
+    # Exact names from live logs: discovery chose gemini-3.8-flash,
+    # then gemini-3.8-flash-tts (ValueError inline_data). The TTS
+    # model must never be a candidate, nor any other non-text model.
+    fake = FakeGenAI(listed=[
+        ("gemini-3.8-flash-tts", ["generateContent"]),
+        ("gemini-3.8-flash", ["generateContent"]),
+        ("gemini-3.8-flash-image", ["generateContent"]),
+        ("gemini-3.8-flash-audio", ["generateContent"]),
+        ("gemini-3.8-flash-embedding", ["generateContent"]),
+        ("gemini-3.8-flash-live", ["generateContent"]),
+        ("gemini-3.8-flash-veo", ["generateContent"]),
+        ("gemini-3.8-flash-imagen", ["generateContent"]),
+        ("gemini-3.8-flash-lyria", ["generateContent"]),
+        ("gemini-3.8-flash-transcribe", ["generateContent"]),
+        ("gemini-3.8-flash-omni", ["generateContent"]),
+        ("gemini-2.5-flash", ["generateContent"]),
+    ])
+    candidates = config.get_candidate_models(genai=fake)
+    assert candidates[0] == "gemini-3.8-flash"
+    for fragment in config.NON_TEXT_MODEL_FRAGMENTS:
+        assert not any(fragment in c for c in candidates), fragment
+    assert "gemini-3.8-flash-tts" not in candidates
+    assert "gemini-2.5-flash" in candidates
+
+
+def test_deadline_exceeded_504_falls_through_to_next_candidate():
+    # Live log: gemini-3.8-flash -> DeadlineExceeded 504. Must try
+    # the next text candidate, not fail the call (and never TTS).
+    fake = FakeGenAI(
+        listed=[
+            ("gemini-3.8-flash-tts", ["generateContent"]),
+            ("gemini-3.8-flash", ["generateContent"]),
+            ("gemini-2.5-flash", ["generateContent"]),
+        ],
+        behaviour={
+            "gemini-3.8-flash": DeadlineExceeded("504 Deadline Exceeded"),
+            "gemini-3.8-flash-tts": ValueError("inline_data mismatch"),
+        },
+    )
+    assert config.generate_text("hi", genai=fake) == "reply from gemini-2.5-flash"
+    assert fake.calls == ["gemini-3.8-flash", "gemini-2.5-flash"]
+    # failed model skipped + resolved cached on the next call
+    fake.calls.clear()
+    assert config.generate_text("hi again", genai=fake) == "reply from gemini-2.5-flash"
+    assert fake.calls == ["gemini-2.5-flash"]
+
+
+def test_service_unavailable_503_falls_through_to_next_candidate():
+    fake = FakeGenAI(
+        listed=[
+            ("gemini-3.8-flash", ["generateContent"]),
+            ("gemini-2.5-flash", ["generateContent"]),
+        ],
+        behaviour={
+            "gemini-3.8-flash": ServiceUnavailable("503 Service Unavailable"),
+        },
+    )
+    assert config.generate_text("hi", genai=fake) == "reply from gemini-2.5-flash"
+    assert fake.calls == ["gemini-3.8-flash", "gemini-2.5-flash"]
+
+
+def test_inline_data_valueerror_falls_through_not_generic():
+    # Safety net if a non-text model ever reaches generate: the
+    # exact live ValueError must fall through, not surface generic.
+    fake = FakeGenAI(
+        list_error=RuntimeError("no listing"),
+        behaviour={
+            "gemini-2.5-flash": ValueError(
+                "inline_data is not supported for this model"
+            ),
+        },
+    )
+    assert config.generate_text("hi", genai=fake) == "reply from gemini-2.0-flash"
+    assert fake.calls == ["gemini-2.5-flash", "gemini-2.0-flash"]
+
+
+def test_all_transient_failures_capped_and_friendly():
+    listed = [(f"gemini-3.{i}-flash", ["generateContent"]) for i in range(9, 0, -1)]
+    fake = FakeGenAI(
+        listed=listed,
+        behaviour={name: DeadlineExceeded("504") for name, _ in listed},
+    )
+    result = config.generate_text("hi", genai=fake)
+    assert len(fake.calls) == config.MAX_CANDIDATES_PER_CALL == 4
+    assert "timed out" in result or "unavailable" in result

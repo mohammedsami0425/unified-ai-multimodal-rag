@@ -7,8 +7,10 @@ The Gemini API key can come from either:
 Model availability varies by API key/project and Google retires model
 names over time, so the model is resolved at runtime: on first use we
 list the models the key can actually access (``genai.list_models``),
-prefer the newest generateContent-capable Gemini Flash model, and cache
-the choice. If listing fails, or a candidate returns NotFound, we walk
+prefer the newest stable generateContent-capable Gemini Flash *text*
+model (TTS/image/audio/live/embedding/etc. excluded), and cache
+the choice. If listing fails, or a candidate returns NotFound /
+DeadlineExceeded (504) / ServiceUnavailable (503) / a timeout, we walk
 a static fallback chain before giving up with a friendly error.
 """
 
@@ -60,7 +62,7 @@ def get_google_api_key():
 
 
 # Static fallback chain, tried in order when model discovery fails or a
-# discovered candidate returns NotFound.
+# discovered candidate fails transiently (NotFound/504/503/timeout).
 FALLBACK_MODELS = [
     "gemini-2.5-flash",
     "gemini-2.0-flash",
@@ -88,7 +90,8 @@ MISSING_KEY_MESSAGE = (
 
 # Runtime caches (per process). _candidate_models is the ordered list to
 # try; _resolved_model is the first model that answered successfully;
-# _failed_models are candidates that returned NotFound and are skipped.
+# _failed_models are candidates that failed (NotFound/504/503/timeout/
+# incompatible) and are skipped for the rest of the process.
 _candidate_models = None
 _resolved_model = None
 _failed_models = set()
@@ -106,6 +109,60 @@ def _is_not_found(exc):
     name = type(exc).__name__.lower()
     text = str(exc).lower()
     return "notfound" in name or "404" in text or "not found" in text
+
+
+def _is_transient(exc):
+    """Errors worth retrying on the next candidate model.
+
+    DeadlineExceeded (504) and ServiceUnavailable (503) are per-model /
+    per-request conditions: another Flash model may answer fine, so
+    they fall through exactly like NotFound instead of failing the
+    whole call. Quota (429) and invalid-key errors are NOT transient
+    here — they would fail identically on every candidate.
+    """
+    name = type(exc).__name__.lower()
+    text = str(exc).lower()
+    if "resourceexhausted" in name or "429" in text or "quota" in text:
+        return False
+    return (
+        _is_timeout(exc)
+        or "deadlineexceeded" in name
+        or "serviceunavailable" in name
+        or "504" in text
+        or "503" in text
+        or "deadline exceeded" in text
+        or "service unavailable" in text
+        # Non-text model slipped through discovery (e.g. TTS reply
+        # has no .text / inline_data mismatch): incompatible model,
+        # try the next candidate rather than failing the call.
+        or "inline_data" in text
+    )
+
+
+# Model-name fragments for non-text modalities. These models may list
+# generateContent yet cannot answer a text chat (TTS returns audio and
+# blows up on response.text with an inline_data ValueError; image /
+# video / live / embedding models are likewise wrong here), so they
+# are excluded from discovery outright.
+NON_TEXT_MODEL_FRAGMENTS = (
+    "tts",
+    "image",
+    "audio",
+    "embedding",
+    "live",
+    "veo",
+    "imagen",
+    "lyria",
+    "transcribe",
+    "omni",
+)
+
+
+def _is_text_flash_model(short_name):
+    lowered = short_name.lower()
+    if "gemini" not in lowered or "flash" not in lowered:
+        return False
+    return not any(fragment in lowered for fragment in NON_TEXT_MODEL_FRAGMENTS)
 
 
 def _accepts_request_options(func):
@@ -204,8 +261,7 @@ def _discover_models(genai, timeout=DISCOVERY_TIMEOUT_SECONDS):
         methods = getattr(model, "supported_generation_methods", None) or []
         if "generateContent" not in methods:
             continue
-        lowered = short.lower()
-        if "gemini" not in lowered or "flash" not in lowered:
+        if not _is_text_flash_model(short):
             continue
         if short not in discovered:
             discovered.append(short)
@@ -320,7 +376,8 @@ def _generate_once(genai, name, content, timeout):
 def generate_text(content, genai=None):
     """Generate text, discovering/falling back across models as needed.
 
-    On NotFound (or a timeout with time still left) for a candidate,
+    On NotFound, DeadlineExceeded (504), ServiceUnavailable (503),
+    a timeout, or an incompatible-model error for a candidate,
     the next candidate is tried automatically, up to
     MAX_CANDIDATES_PER_CALL attempts. Other errors (quota, invalid
     key, ...) stop immediately with a friendly message. The first
@@ -368,14 +425,16 @@ def generate_text(content, genai=None):
         except Exception as exc:
             _log_failure("generate_content", exc, model=name, api_key=api_key)
             last_exc = exc
-            if _is_not_found(exc):
+            if _is_not_found(exc) or _is_transient(exc):
+                # Retired model, DeadlineExceeded (504),
+                # ServiceUnavailable (503), timeout, or an
+                # incompatible non-text model: skip it for the rest
+                # of the process and try the next candidate, as
+                # long as the total budget leaves a meaningful
+                # window. Candidate count stays capped above.
                 _failed_models.add(name)
                 if _resolved_model == name:
                     _resolved_model = None
-                continue
-            if _is_timeout(exc):
-                # A hung/slow model: try the next candidate only if
-                # the total budget still leaves a meaningful window.
                 if deadline - time.monotonic() > 2.0:
                     continue
                 break
