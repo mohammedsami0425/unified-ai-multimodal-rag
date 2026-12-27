@@ -7,7 +7,7 @@ from modules.config import MISSING_KEY_MESSAGE, generate_text, get_google_api_ke
 def get_gemini_reply(prompt):
     if not get_google_api_key():
         return MISSING_KEY_MESSAGE
-    return generate_text(prompt)
+    return generate_text(prompt, mode="fast")
 
 
 def get_gemini_rag_reply(context, question):

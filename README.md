@@ -1,8 +1,8 @@
 # SAM AI — Personal Multi-Tool AI
 
-Sam's personal AI tool: nine specialist modes in one premium dark navy/yellow Streamlit app, powered by Gemini (runtime-discovered model with fallback + hard timeouts). Optional Groq / OpenRouter engines activate automatically if `GROQ_API_KEY` / `OPENROUTER_API_KEY` are added to Secrets — Gemini alone is enough.
+Sam's personal AI tool: nine specialist modes in one premium dark navy/yellow Streamlit app, speed-first: if `GROQ_API_KEY` is added to Secrets, Groq becomes the default engine (llama-3.1-8b-instant for chat, llama-3.3-70b-versatile for quality modes, both configurable) with real token streaming; Gemini is the vision engine and fallback (runtime-discovered flash-lite-first for chat / newest Flash for quality, per-model quota fall-through — free-tier quota is per model, so a 429 moves to the next candidate — plus hard timeouts and background discovery warm-up). OpenRouter also activates if `OPENROUTER_API_KEY` is added. Gemini alone is enough.
 
-**Tools:** 💬 Smart Chat (memory + streaming display) · 📄 Document Brain (PDF/DOCX/TXT/CSV Q&A with [Chunk n] citations) · 🖼️ Image Lab (describe/OCR/translate/solve/captions) · ▶️ YouTube Brain (transcript summary + Q&A) · 📝 Notes Forge (notes/flashcards/cheat sheets) · 🌐 Translator · 💻 Code Helper · 🎯 Interview Prep (mock Q&A, STAR polish, JD decode) · ✉️ Email & Resume polisher. Session outputs download as markdown.
+**Tools:** 💬 Smart Chat (memory + real token streaming) · 📄 Document Brain (PDF/DOCX/TXT/CSV Q&A with [Chunk n] citations) · 🖼️ Image Lab (describe/OCR/translate/solve/captions) · ▶️ YouTube Brain (transcript summary + Q&A) · 📝 Notes Forge (notes/flashcards/cheat sheets) · 🌐 Translator · 💻 Code Helper · 🎯 Interview Prep (mock Q&A, STAR polish, JD decode) · ✉️ Email & Resume polisher. Session outputs download as markdown.
 
 Live: https://unified-ai-multimodal-rag.streamlit.app/
 

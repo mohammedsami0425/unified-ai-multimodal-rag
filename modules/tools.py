@@ -6,7 +6,7 @@ help, Gemini-style multimodal grounding, Perplexity-style citations)
 and routes it through the selected provider.
 """
 
-from modules.providers import generate
+from modules.providers import generate, generate_stream
 
 PERSONA = (
     "You are Sam's personal AI tool — sharp, practical, no fluff. "
@@ -15,18 +15,29 @@ PERSONA = (
 )
 
 
+CHAT_PERSONA = "You are Sam's personal AI. Sharp, practical, no fluff. Markdown when it helps."
+
+
+def _chat_prompt(history, question):
+    # Lean prompt = faster first token: short persona, last 6 turns,
+    # each clipped. Older context rarely changes the answer.
+    convo = "\n".join(
+        f"{'Sam' if m['role'] == 'user' else 'AI'}: {m['content'][:600]}"
+        for m in history[-6:]
+    )
+    if convo:
+        return f"{CHAT_PERSONA}\n\n{convo}\nSam: {question}\nAI:"
+    return f"{CHAT_PERSONA}\n\nSam: {question}\nAI:"
+
+
 def smart_chat(history, question, provider="Gemini"):
     """history: list of {'role': 'user'|'assistant', 'content': str}"""
-    convo = "\n".join(
-        f"{'Sam' if m['role'] == 'user' else 'AI'}: {m['content']}"
-        for m in history[-12:]
-    )
-    prompt = (
-        f"{PERSONA}\n\nConversation so far:\n{convo}\n\n"
-        f"Sam: {question}\n\nReply as the AI. Think step by step internally, "
-        "then give the clean final answer with structure where it helps."
-    )
-    return generate(prompt, provider)
+    return generate(_chat_prompt(history, question), provider, mode="fast")
+
+
+def smart_chat_stream(history, question, provider="Gemini"):
+    """Streaming Smart Chat: yields chunks for st.write_stream."""
+    yield from generate_stream(_chat_prompt(history, question), provider, mode="fast")
 
 
 def document_qa(chunks, question, provider="Gemini"):
@@ -38,7 +49,7 @@ def document_qa(chunks, question, provider="Gemini"):
         "the chunks, say 'Not found in the uploaded document.' and stop.\n\n"
         f"{context}\n\nQuestion: {question}"
     )
-    return generate(prompt, provider)
+    return generate(prompt, provider, mode="quality")
 
 
 IMAGE_TASKS = {
@@ -64,7 +75,7 @@ def youtube_summary(transcript, provider="Gemini"):
         "## Actionable takeaways\n## One-line verdict: worth watching fully?\n\n"
         f"Transcript:\n{transcript[:30000]}"
     )
-    return generate(prompt, provider)
+    return generate(prompt, provider, mode="quality")
 
 
 def youtube_qa(transcript, question, provider="Gemini"):
@@ -73,7 +84,7 @@ def youtube_qa(transcript, question, provider="Gemini"):
         f"line as evidence. If not covered, say so.\n\nTranscript:\n"
         f"{transcript[:30000]}\n\nQuestion: {question}"
     )
-    return generate(prompt, provider)
+    return generate(prompt, provider, mode="quality")
 
 
 def notes_forge(topic_or_text, style="Structured notes", provider="Gemini"):
@@ -88,7 +99,7 @@ def notes_forge(topic_or_text, style="Structured notes", provider="Gemini"):
         f"{PERSONA}\n\nTurn the following into {styles.get(style, styles['Structured notes'])}.\n\n"
         f"Topic/content:\n{topic_or_text}"
     )
-    return generate(prompt, provider)
+    return generate(prompt, provider, mode="quality")
 
 
 def translate(text, target_language, tone="Natural", provider="Gemini"):
@@ -97,7 +108,7 @@ def translate(text, target_language, tone="Natural", provider="Gemini"):
         "Keep meaning, names and numbers exact. Output the translation "
         f"first; if any phrase is idiomatic, add a short note after.\n\n{text}"
     )
-    return generate(prompt, provider)
+    return generate(prompt, provider, mode="fast")
 
 
 def code_helper(request, code="", language="Python", provider="Gemini"):
@@ -107,7 +118,7 @@ def code_helper(request, code="", language="Python", provider="Gemini"):
         + "\nGive: 1) the solution code in a fenced block, 2) how it works "
         "in 3-5 bullets, 3) edge cases / how to run it. Keep it runnable."
     )
-    return generate(prompt, provider)
+    return generate(prompt, provider, mode="quality")
 
 
 def interview_prep(role, question_or_topic, mode="Mock Q&A", provider="Gemini"):
@@ -121,7 +132,7 @@ def interview_prep(role, question_or_topic, mode="Mock Q&A", provider="Gemini"):
         f"{PERSONA}\n\nTarget role: {role}\n{modes.get(mode, modes['Mock Q&A'])}\n\n"
         f"Input:\n{question_or_topic}"
     )
-    return generate(prompt, provider)
+    return generate(prompt, provider, mode="quality")
 
 
 def polisher(text, kind="Email", tone="Professional", provider="Gemini"):
@@ -131,4 +142,4 @@ def polisher(text, kind="Email", tone="Professional", provider="Gemini"):
         "Output the polished version first, then a short 'What changed' list.\n\n"
         f"{text}"
     )
-    return generate(prompt, provider)
+    return generate(prompt, provider, mode="fast")

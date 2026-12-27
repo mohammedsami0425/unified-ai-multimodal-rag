@@ -12,9 +12,10 @@ from modules import doc_processor, providers, tools, video_processor
 def _capture(monkeypatch):
     seen = {}
 
-    def fake_generate(prompt, provider="Gemini"):
+    def fake_generate(prompt, provider="Gemini", mode="quality"):
         seen["prompt"] = prompt
         seen["provider"] = provider
+        seen["mode"] = mode
         return "ok"
 
     monkeypatch.setattr(tools, "generate", fake_generate)

@@ -5,14 +5,12 @@ navy/yellow interface, powered by Gemini (runtime-discovered model,
 hard timeouts) with optional Groq/OpenRouter if keys are added later.
 """
 
-import time
-
 import streamlit as st
 from PIL import Image
 
-from modules import doc_processor, tools, video_processor
+from modules import config, doc_processor, tools, video_processor
 from modules.config import get_google_api_key
-from modules.providers import available_providers, provider_status
+from modules.providers import available_providers, default_provider, provider_status
 
 st.set_page_config(page_title="SAM AI — Personal AI Tool", layout="wide", page_icon="⚡")
 
@@ -80,6 +78,17 @@ if "outputs" not in st.session_state:
 status = provider_status()
 providers = available_providers()
 
+# Speed: restore last known-good models from this session (skips
+# rediscovery on reruns) and warm up discovery in the background so
+# the first message never pays the model-listing latency. The key is
+# resolved here on the script thread; the warm-up thread never
+# touches st.secrets.
+for _mode in ("fast", "quality"):
+    config.set_resolved_model(_mode, st.session_state.get(f"resolved_model_{_mode}"))
+if not st.session_state.get("warmup_started"):
+    st.session_state.warmup_started = True
+    config.warm_up_discovery(get_google_api_key())
+
 # ---------- Sidebar ----------
 with st.sidebar:
     st.markdown("## ⚡ SAM AI")
@@ -89,7 +98,10 @@ with st.sidebar:
         label_visibility="collapsed",
     )
     st.divider()
-    provider = st.selectbox("AI engine", providers)
+    provider = st.selectbox(
+        "AI engine", providers,
+        index=providers.index(default_provider()) if default_provider() in providers else 0,
+    )
     for name, ok in status.items():
         st.caption(f"{'🟢' if ok else '⚪'} {name}" + ("" if ok else " — add key in Secrets to enable"))
     st.divider()
@@ -115,8 +127,8 @@ st.markdown(
     {engine_pills}</div>""",
     unsafe_allow_html=True,
 )
-if not get_google_api_key():
-    st.warning("Gemini API key missing — add GOOGLE_API_KEY to Streamlit Secrets (deployed) or .env (local). UI preview only until then.")
+if not any(status.values()):
+    st.warning("No AI key found — add GROQ_API_KEY (fastest, free) or GOOGLE_API_KEY to Streamlit Secrets (deployed) or .env (local). UI preview only until then.")
 
 cols = st.columns(3)
 for i, (name, desc) in enumerate(MODES):
@@ -141,17 +153,6 @@ def show_result(title, body):
                        file_name="sam-ai-output.md", key=f"dl_{len(st.session_state.outputs)}")
 
 
-def stream_text(text):
-    """Typewriter reveal so replies feel alive (streaming display)."""
-    placeholder = st.empty()
-    shown = ""
-    for word in text.split(" "):
-        shown += word + " "
-        placeholder.markdown(shown + "▌")
-        time.sleep(0.012)
-    placeholder.markdown(text)
-
-
 # ---------- Modes ----------
 if mode == "💬 Smart Chat":
     st.markdown('<div class="mode-sub">Ask anything — it remembers this conversation.</div>', unsafe_allow_html=True)
@@ -164,9 +165,15 @@ if mode == "💬 Smart Chat":
         with st.chat_message("user"):
             st.markdown(question)
         with st.chat_message("assistant"):
-            with st.spinner("Thinking…"):
-                reply = tools.smart_chat(st.session_state.chat[:-1], question, provider)
-            stream_text(reply)
+            # Real token streaming: first words appear as the model
+            # produces them, no spinner-then-wall-of-text.
+            reply = st.write_stream(
+                tools.smart_chat_stream(st.session_state.chat[:-1], question, provider)
+            )
+        for _mode in ("fast", "quality"):
+            _resolved = config.get_resolved_model(_mode)
+            if _resolved:
+                st.session_state[f"resolved_model_{_mode}"] = _resolved
         st.session_state.chat.append({"role": "assistant", "content": reply})
         remember(f"Chat: {question[:60]}", reply)
 

@@ -6,16 +6,26 @@ The Gemini API key can come from either:
 
 Model availability varies by API key/project and Google retires model
 names over time, so the model is resolved at runtime: on first use we
-list the models the key can actually access (``genai.list_models``),
-prefer the newest stable generateContent-capable Gemini Flash *text*
-model (TTS/image/audio/live/embedding/etc. excluded), and cache
-the choice. If listing fails, or a candidate returns NotFound /
-DeadlineExceeded (504) / ServiceUnavailable (503) / a timeout, we walk
-a static fallback chain before giving up with a friendly error.
+list the models the key can actually access (``genai.list_models``)
+and cache the choice. Two orderings share that one discovery:
+``mode="fast"`` (chat) prefers flash-lite variants first for the
+lowest time-to-first-token; ``mode="quality"`` (documents/code/notes)
+prefers the newest stable non-lite Flash. TTS/image/audio/live/
+embedding/etc. models are always excluded.
+
+Free-tier quota is PER MODEL (e.g. 20 requests/day per model), so a
+429 ResourceExhausted on one candidate falls through to the next —
+a different model is a different quota bucket. The same fall-through
+applies to NotFound / DeadlineExceeded (504) / ServiceUnavailable
+(503) / timeouts. Only when every candidate is exhausted (or the key
+itself is invalid) does the call stop with a friendly error. The
+candidate list deliberately mixes lite, current and older Flash
+models for quota diversity.
 """
 
 import inspect
 import os
+import queue
 import re
 import sys
 import threading
@@ -61,12 +71,22 @@ def get_google_api_key():
         return None
 
 
-# Static fallback chain, tried in order when model discovery fails or a
-# discovered candidate fails transiently (NotFound/504/503/timeout).
+# Static fallback chains, tried in order when model discovery fails or
+# a discovered candidate fails (NotFound/504/503/timeout/429 quota).
+# Quality: newest non-lite first. Fast (chat): lite first for speed,
+# then progressively heavier/older models — each is also a separate
+# free-tier quota bucket, so diversity here is quota diversity.
 FALLBACK_MODELS = [
     "gemini-2.5-flash",
     "gemini-2.0-flash",
     "gemini-2.0-flash-lite",
+    "gemini-flash-latest",
+]
+FAST_FALLBACK_MODELS = [
+    "gemini-2.5-flash-lite",
+    "gemini-2.0-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-2.0-flash",
     "gemini-flash-latest",
 ]
 
@@ -78,31 +98,62 @@ GEMINI_MODEL = FALLBACK_MODELS[0]
 # timeout/failure; each generate attempt is capped, at most
 # MAX_CANDIDATES_PER_CALL models are tried, and the whole call
 # (discovery + attempts) is bounded by TOTAL_TIMEOUT_SECONDS.
+# Fast/chat mode uses tighter budgets so a slow candidate is abandoned
+# quickly in favour of the next one; streaming shows first tokens as
+# soon as they arrive either way.
 DISCOVERY_TIMEOUT_SECONDS = 8.0
 GENERATE_TIMEOUT_SECONDS = 25.0
 TOTAL_TIMEOUT_SECONDS = 55.0
-MAX_CANDIDATES_PER_CALL = 4
+FAST_GENERATE_TIMEOUT_SECONDS = 15.0
+FAST_TOTAL_TIMEOUT_SECONDS = 40.0
+MAX_CANDIDATES_PER_CALL = 6
 
 MISSING_KEY_MESSAGE = (
     "⚠️ Gemini API key missing. Add GOOGLE_API_KEY to your .env file "
     "(local) or Streamlit Secrets (deployed) and restart the app."
 )
 
-# Runtime caches (per process). _candidate_models is the ordered list to
-# try; _resolved_model is the first model that answered successfully;
+# Runtime caches (per process). _discovered_models is the raw
+# generateContent-capable text-Flash list from one discovery, shared by
+# both orderings; _resolved_models[mode] is the first model that
+# answered successfully in that mode (also mirrored into Streamlit
+# session_state by the app so reruns/new sessions skip rediscovery);
 # _failed_models are candidates that failed (NotFound/504/503/timeout/
-# incompatible) and are skipped for the rest of the process.
-_candidate_models = None
-_resolved_model = None
+# 429 quota/incompatible) and are skipped for the rest of the process —
+# for quota that is exactly right, the bucket refills tomorrow, not
+# this session. _discovery_lock makes warm-up + first call share one
+# listing instead of racing two.
+_discovered_models = None
+_resolved_models = {}
 _failed_models = set()
+_discovery_lock = threading.Lock()
+_warmup_started = False
 
 
 def _reset_model_cache():
     """Clear runtime model caches (used by tests)."""
-    global _candidate_models, _resolved_model
-    _candidate_models = None
-    _resolved_model = None
+    global _discovered_models, _warmup_started
+    _discovered_models = None
+    _resolved_models.clear()
     _failed_models.clear()
+    _warmup_started = False
+
+
+def get_resolved_model(mode="quality"):
+    """Model that last answered in ``mode`` (or None)."""
+    return _resolved_models.get(mode)
+
+
+def set_resolved_model(mode, model):
+    """Restore a resolved model (e.g. from st.session_state).
+
+    Lets a fresh session/rerun go straight to a known-good model
+    without waiting on discovery; discovery still runs (warm-up) to
+    populate fallbacks behind it.
+    """
+    if model:
+        _resolved_models[mode] = model
+        _failed_models.discard(model)
 
 
 def _is_not_found(exc):
@@ -111,21 +162,33 @@ def _is_not_found(exc):
     return "notfound" in name or "404" in text or "not found" in text
 
 
+def _is_quota(exc):
+    name = type(exc).__name__.lower()
+    text = str(exc).lower()
+    return (
+        "resourceexhausted" in name
+        or "429" in text
+        or "quota" in text
+        or "rate limit" in text
+    )
+
+
 def _is_transient(exc):
     """Errors worth retrying on the next candidate model.
 
-    DeadlineExceeded (504) and ServiceUnavailable (503) are per-model /
-    per-request conditions: another Flash model may answer fine, so
-    they fall through exactly like NotFound instead of failing the
-    whole call. Quota (429) and invalid-key errors are NOT transient
-    here — they would fail identically on every candidate.
+    DeadlineExceeded (504), ServiceUnavailable (503) and quota
+    ResourceExhausted (429) are per-model conditions: free-tier quota
+    is per model (e.g. 20 requests/day), so the next candidate is a
+    fresh quota bucket and may answer fine. They fall through exactly
+    like NotFound; the call only stops when every candidate is
+    exhausted. Invalid-key errors are NOT transient — they would fail
+    identically on every candidate.
     """
     name = type(exc).__name__.lower()
     text = str(exc).lower()
-    if "resourceexhausted" in name or "429" in text or "quota" in text:
-        return False
     return (
-        _is_timeout(exc)
+        _is_quota(exc)
+        or _is_timeout(exc)
         or "deadlineexceeded" in name
         or "serviceunavailable" in name
         or "504" in text
@@ -238,6 +301,39 @@ def _flash_sort_key(name):
     return (bucket, -version[0], -version[1], is_preview, is_lite, lowered)
 
 
+def _flash_sort_key_fast(name):
+    """Sort key for chat: flash-lite first (fastest), newest lite first.
+
+    Lite models have the lowest time-to-first-token and their own
+    quota buckets; non-lite current/older models follow as fallbacks,
+    the "latest" alias last (it tracks the heavy model).
+    """
+    lowered = name.lower()
+    match = re.search(r"gemini-(\d+)(?:\.(\d+))?", lowered)
+    version = (int(match.group(1)), int(match.group(2) or 0)) if match else (0, 0)
+    is_preview = 1 if ("preview" in lowered or "exp" in lowered) else 0
+    if "latest" in lowered:
+        bucket = 3
+    elif "lite" in lowered:
+        bucket = 0
+    elif version >= (2, 0):
+        bucket = 1
+    else:
+        bucket = 2
+    return (bucket, -version[0], -version[1], is_preview, lowered)
+
+
+def _order_candidates(models, mode):
+    """Order discovered models for ``mode`` + append fallback chain."""
+    key = _flash_sort_key_fast if mode == "fast" else _flash_sort_key
+    ordered = sorted(models, key=key)
+    fallbacks = FAST_FALLBACK_MODELS if mode == "fast" else FALLBACK_MODELS
+    for fallback in fallbacks:
+        if fallback not in ordered:
+            ordered.append(fallback)
+    return ordered
+
+
 def _list_models(genai, timeout):
     """List models, passing the SDK request timeout if supported."""
     if _accepts_request_options(genai.list_models):
@@ -246,8 +342,9 @@ def _list_models(genai, timeout):
 
 
 def _discover_models(genai, timeout=DISCOVERY_TIMEOUT_SECONDS):
-    """Return ordered generateContent-capable Gemini Flash model names.
+    """Return generateContent-capable Gemini Flash text model names.
 
+    Raw (unordered) list; ordering is per-mode in _order_candidates.
     Listing (including lazy pagination) runs under a hard timeout; on
     timeout/failure the caller falls back to the static chain at once.
     """
@@ -265,49 +362,75 @@ def _discover_models(genai, timeout=DISCOVERY_TIMEOUT_SECONDS):
             continue
         if short not in discovered:
             discovered.append(short)
-    discovered.sort(key=_flash_sort_key)
     return discovered
 
 
-def get_candidate_models(genai=None, deadline=None, api_key=None):
-    """Ordered model candidates: discovered first, then fallbacks.
+def _ensure_discovery(genai=None, deadline=None, api_key=None):
+    """Run discovery once per process (thread-safe) and cache raw list.
 
-    Discovery runs once per process and is cached. If listing fails,
-    times out, or finds nothing usable, the static fallback chain is
-    used immediately. ``deadline`` (monotonic) caps how long discovery
-    may spend so the caller's total budget is respected.
+    Returns the discovered list ([] if listing failed/timed out — the
+    static fallback chains then carry the call, and discovery is not
+    retried this process so a broken listing never taxes every call).
     """
-    global _candidate_models
-    if _candidate_models is not None:
-        return list(_candidate_models)
+    global _discovered_models
+    if _discovered_models is not None:
+        return _discovered_models
+    with _discovery_lock:
+        if _discovered_models is not None:
+            return _discovered_models
+        timeout = DISCOVERY_TIMEOUT_SECONDS
+        if deadline is not None:
+            timeout = min(timeout, deadline - time.monotonic())
+        try:
+            if timeout <= 0:
+                raise TimeoutError("model discovery skipped: no time budget left")
+            if genai is None:
+                import google.generativeai as genai
+            # Key is resolved by the caller on the main (Streamlit
+            # script) thread and passed in explicitly; never read
+            # st.secrets from a worker/warm-up thread.
+            if api_key is None:
+                api_key = get_google_api_key()
+            genai.configure(api_key=api_key)
+            _discovered_models = _discover_models(genai, timeout=timeout)
+        except Exception as exc:
+            _log_failure("model discovery", exc, api_key=api_key)
+            _discovered_models = []
+        return _discovered_models
 
-    timeout = DISCOVERY_TIMEOUT_SECONDS
-    if deadline is not None:
-        timeout = min(timeout, deadline - time.monotonic())
 
-    candidates = []
-    try:
-        if timeout <= 0:
-            raise TimeoutError("model discovery skipped: no time budget left")
-        if genai is None:
-            import google.generativeai as genai
-        # Key is resolved by the caller on the main (Streamlit script)
-        # thread and passed in explicitly; never read st.secrets from
-        # the discovery worker thread.
-        if api_key is None:
-            api_key = get_google_api_key()
-        genai.configure(api_key=api_key)
-        candidates = _discover_models(genai, timeout=timeout)
-    except Exception as exc:
-        _log_failure("model discovery", exc, api_key=api_key)
-        candidates = []
+def get_candidate_models(genai=None, deadline=None, api_key=None, mode="quality"):
+    """Ordered candidates for ``mode``: discovered first, then fallbacks.
 
-    for fallback in FALLBACK_MODELS:
-        if fallback not in candidates:
-            candidates.append(fallback)
+    mode="fast" (chat) puts flash-lite first; mode="quality" puts the
+    newest non-lite first. Both include lite + older models behind the
+    head for per-model quota diversity. Discovery itself runs once.
+    """
+    discovered = _ensure_discovery(genai=genai, deadline=deadline, api_key=api_key)
+    return _order_candidates(discovered, mode)
 
-    _candidate_models = candidates
-    return list(candidates)
+
+def warm_up_discovery(api_key=None):
+    """Kick off model discovery in a background thread (app load).
+
+    The first user message then skips the listing latency entirely.
+    ``api_key`` must be resolved by the caller on the main thread —
+    the warm-up thread never touches st.secrets. Returns True if a
+    warm-up thread was started, False if already done/started/no key.
+    """
+    global _warmup_started
+    if _discovered_models is not None or _warmup_started or not api_key:
+        return False
+    _warmup_started = True
+
+    def runner():
+        try:
+            _ensure_discovery(api_key=api_key)
+        except Exception:
+            pass  # _ensure_discovery already logged; fallbacks apply
+
+    threading.Thread(target=runner, daemon=True, name="gemini-warmup").start()
+    return True
 
 
 def friendly_gemini_error(exc):
@@ -357,6 +480,54 @@ def friendly_gemini_error(exc):
     )
 
 
+def _mode_budgets(mode):
+    if mode == "fast":
+        return FAST_GENERATE_TIMEOUT_SECONDS, FAST_TOTAL_TIMEOUT_SECONDS
+    return GENERATE_TIMEOUT_SECONDS, TOTAL_TIMEOUT_SECONDS
+
+
+def _prepare(genai, mode):
+    """Resolve key/configure/candidates for a call.
+
+    Returns (api_key, candidates, deadline) or (None, friendly, None).
+    Key is resolved exactly once, here on the calling (Streamlit
+    script) thread, and passed explicitly onwards; worker threads
+    spawned for timeouts/streaming must never touch st.secrets.
+    """
+    api_key = get_google_api_key()
+    if not api_key:
+        return None, MISSING_KEY_MESSAGE, None
+    try:
+        genai.configure(api_key=api_key)
+    except Exception as exc:
+        _log_failure("configure", exc, api_key=api_key)
+        return None, friendly_gemini_error(exc), None
+
+    _, total = _mode_budgets(mode)
+    deadline = time.monotonic() + total
+    resolved = _resolved_models.get(mode)
+    if resolved and _discovered_models is None and _discovery_lock.locked():
+        # Warm-up listing still in flight but we already know a model
+        # that answers (restored from session): don't block on it.
+        candidates = _order_candidates([], mode)
+    else:
+        candidates = get_candidate_models(
+            genai=genai, deadline=deadline, api_key=api_key, mode=mode
+        )
+    if resolved:
+        if resolved in candidates:
+            candidates.remove(resolved)
+        candidates.insert(0, resolved)
+    candidates = [c for c in candidates if c not in _failed_models]
+    return api_key, candidates[:MAX_CANDIDATES_PER_CALL], deadline
+
+
+def _mark_failed(mode, name):
+    _failed_models.add(name)
+    if _resolved_models.get(mode) == name:
+        _resolved_models.pop(mode, None)
+
+
 def _generate_once(genai, name, content, timeout):
     """One generate attempt under a hard timeout; returns reply text."""
     model = genai.GenerativeModel(model_name=name)
@@ -373,42 +544,26 @@ def _generate_once(genai, name, content, timeout):
     return _call_with_timeout(call, timeout, f"generate_content ({name})")
 
 
-def generate_text(content, genai=None):
+def generate_text(content, genai=None, mode="quality"):
     """Generate text, discovering/falling back across models as needed.
 
-    On NotFound, DeadlineExceeded (504), ServiceUnavailable (503),
-    a timeout, or an incompatible-model error for a candidate,
-    the next candidate is tried automatically, up to
-    MAX_CANDIDATES_PER_CALL attempts. Other errors (quota, invalid
-    key, ...) stop immediately with a friendly message. The first
-    model that answers is cached and tried first on subsequent calls.
-
-    Every stage is time-bounded: discovery, each attempt, and the
-    whole call (TOTAL_TIMEOUT_SECONDS), so the UI can never spin
-    indefinitely on a hung SDK call.
+    mode="fast" (chat) tries flash-lite first with tighter budgets;
+    mode="quality" (doc/code/notes) tries the newest non-lite first.
+    On NotFound, quota ResourceExhausted (429 — per-model bucket, so
+    the next candidate may have quota), DeadlineExceeded (504),
+    ServiceUnavailable (503), a timeout, or an incompatible-model
+    error, the next candidate is tried automatically, up to
+    MAX_CANDIDATES_PER_CALL attempts. Only invalid-key/generic errors
+    stop immediately; quota stops the call only once every candidate
+    is exhausted. The first model that answers is cached per mode
+    and tried first on subsequent calls.
     """
-    global _resolved_model
-    # Resolve the key exactly once, here on the calling (Streamlit
-    # script) thread, and pass it explicitly onwards. Worker threads
-    # spawned for timeouts must never touch st.secrets.
-    api_key = get_google_api_key()
-    if not api_key:
-        return MISSING_KEY_MESSAGE
     if genai is None:
         import google.generativeai as genai
-    try:
-        genai.configure(api_key=api_key)
-    except Exception as exc:
-        _log_failure("configure", exc, api_key=api_key)
-        return friendly_gemini_error(exc)
-
-    deadline = time.monotonic() + TOTAL_TIMEOUT_SECONDS
-    candidates = get_candidate_models(genai=genai, deadline=deadline, api_key=api_key)
-    if _resolved_model and _resolved_model in candidates:
-        candidates.remove(_resolved_model)
-        candidates.insert(0, _resolved_model)
-    candidates = [c for c in candidates if c not in _failed_models]
-    candidates = candidates[:MAX_CANDIDATES_PER_CALL]
+    api_key, candidates, deadline = _prepare(genai, mode)
+    if api_key is None:
+        return candidates  # friendly message / missing key
+    per_attempt, _ = _mode_budgets(mode)
 
     last_exc = None
     for name in candidates:
@@ -417,36 +572,149 @@ def generate_text(content, genai=None):
             last_exc = TimeoutError("generate_text timed out")
             _log_failure("generate_text budget", last_exc, model=name, api_key=api_key)
             break
-        timeout = min(GENERATE_TIMEOUT_SECONDS, remaining)
+        timeout = min(per_attempt, remaining)
         try:
             text = _generate_once(genai, name, content, timeout)
-            _resolved_model = name
+            _resolved_models[mode] = name
             return text
         except Exception as exc:
             _log_failure("generate_content", exc, model=name, api_key=api_key)
             last_exc = exc
             if _is_not_found(exc) or _is_transient(exc):
-                # Retired model, DeadlineExceeded (504),
-                # ServiceUnavailable (503), timeout, or an
-                # incompatible non-text model: skip it for the rest
-                # of the process and try the next candidate, as
-                # long as the total budget leaves a meaningful
-                # window. Candidate count stays capped above.
-                _failed_models.add(name)
-                if _resolved_model == name:
-                    _resolved_model = None
+                # Retired model, per-model quota bucket exhausted,
+                # 504/503, timeout, or incompatible non-text model:
+                # skip it for the rest of the process and try the
+                # next candidate while budget remains.
+                _mark_failed(mode, name)
                 if deadline - time.monotonic() > 2.0:
                     continue
                 break
             return friendly_gemini_error(exc)
     if last_exc is not None:
         return friendly_gemini_error(last_exc)
+    if not candidates:
+        # Every candidate already failed earlier this process (e.g.
+        # all per-model quota buckets exhausted).
+        return (
+            "⚠️ All AI models are currently unavailable — free-tier "
+            "quota may be exhausted for today. Please try again later."
+        )
     exc = RuntimeError("no model candidates")
     _log_failure("generate_text", exc, api_key=api_key)
     return friendly_gemini_error(exc)
 
 
-def safe_generate_text(model_or_content, content=None, genai=None):
+def _accepts_stream(func):
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+    if "stream" in params:
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _stream_once(genai, name, content, timeout):
+    """Yield text chunks from one candidate; raise on failure.
+
+    The SDK iterator runs in a daemon producer thread feeding a queue,
+    so a hung stream is bounded by ``timeout`` (time to first chunk
+    and between chunks) instead of blocking the UI. If the SDK/mock
+    has no stream support, falls back to one non-stream call yielded
+    as a single chunk.
+    """
+    model = genai.GenerativeModel(model_name=name)
+    if not _accepts_stream(model.generate_content):
+        yield _generate_once(genai, name, content, timeout)
+        return
+
+    chunks_q = queue.Queue()
+
+    def producer():
+        try:
+            kwargs = {"stream": True}
+            if _accepts_request_options(model.generate_content):
+                kwargs["request_options"] = {"timeout": timeout}
+            for chunk in model.generate_content(content, **kwargs):
+                text = getattr(chunk, "text", "") or ""
+                if text:
+                    chunks_q.put(("chunk", text))
+            chunks_q.put(("done", None))
+        except BaseException as exc:  # surfaced to caller below
+            chunks_q.put(("error", exc))
+
+    threading.Thread(target=producer, daemon=True).start()
+    while True:
+        try:
+            kind, payload = chunks_q.get(timeout=timeout)
+        except queue.Empty:
+            raise TimeoutError(f"stream ({name}) timed out after {timeout:.0f}s")
+        if kind == "chunk":
+            yield payload
+        elif kind == "error":
+            raise payload
+        else:
+            return
+
+
+def generate_text_stream(content, genai=None, mode="fast"):
+    """Streaming variant of generate_text: yields reply chunks live.
+
+    Same candidate order, quota/transient fall-through and budgets.
+    Fall-through happens only if a candidate fails BEFORE yielding
+    any chunk; once text is on screen a mid-stream failure ends the
+    reply with a friendly note instead of restarting on another
+    model (which would duplicate text). Always yields at least one
+    string (the friendly error if every candidate fails).
+    """
+    if genai is None:
+        import google.generativeai as genai
+    api_key, candidates, deadline = _prepare(genai, mode)
+    if api_key is None:
+        yield candidates
+        return
+    per_attempt, _ = _mode_budgets(mode)
+
+    last_exc = None
+    for name in candidates:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            last_exc = TimeoutError("generate_text_stream timed out")
+            _log_failure("generate_text budget", last_exc, model=name, api_key=api_key)
+            break
+        timeout = min(per_attempt, remaining)
+        yielded = False
+        try:
+            for chunk in _stream_once(genai, name, content, timeout):
+                yielded = True
+                yield chunk
+            _resolved_models[mode] = name
+            return
+        except Exception as exc:
+            _log_failure("generate_content stream", exc, model=name, api_key=api_key)
+            last_exc = exc
+            if yielded:
+                yield "\n\n" + friendly_gemini_error(exc)
+                return
+            if _is_not_found(exc) or _is_transient(exc):
+                _mark_failed(mode, name)
+                if deadline - time.monotonic() > 2.0:
+                    continue
+                break
+            yield friendly_gemini_error(exc)
+            return
+    if last_exc is not None:
+        yield friendly_gemini_error(last_exc)
+    elif not candidates:
+        yield (
+            "⚠️ All AI models are currently unavailable — free-tier "
+            "quota may be exhausted for today. Please try again later."
+        )
+    else:
+        yield friendly_gemini_error(RuntimeError("no model candidates"))
+
+
+def safe_generate_text(model_or_content, content=None, genai=None, mode="quality"):
     """Backwards-compatible wrapper.
 
     Old call style: safe_generate_text(model, content) — the passed
@@ -455,4 +723,4 @@ def safe_generate_text(model_or_content, content=None, genai=None):
     """
     if content is None:
         content = model_or_content
-    return generate_text(content, genai=genai)
+    return generate_text(content, genai=genai, mode=mode)

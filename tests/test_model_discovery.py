@@ -126,14 +126,20 @@ def test_all_notfound_gives_friendly_error():
     assert fake.calls == config.FALLBACK_MODELS
 
 
-def test_quota_error_stops_immediately():
+def test_quota_error_falls_through_to_next_model_bucket():
+    # Free-tier quota is PER MODEL (20/day): a 429 on one candidate
+    # must try the next model (fresh bucket), not stop the call.
     fake = FakeGenAI(
         list_error=RuntimeError("no listing"),
         behaviour={"gemini-2.5-flash": RuntimeError("429 quota exceeded")},
     )
     result = config.generate_text("hi", genai=fake)
-    assert "quota" in result
-    assert fake.calls == ["gemini-2.5-flash"]
+    assert result == "reply from gemini-2.0-flash"
+    assert fake.calls == ["gemini-2.5-flash", "gemini-2.0-flash"]
+    # quota-exhausted model skipped for the rest of the process
+    fake.calls.clear()
+    assert config.generate_text("hi again", genai=fake) == "reply from gemini-2.0-flash"
+    assert fake.calls == ["gemini-2.0-flash"]
 
 
 def test_missing_key():
@@ -204,7 +210,7 @@ def test_candidates_capped_per_call(monkeypatch):
     )
     result = config.generate_text("hi", genai=fake)
     assert "currently unavailable" in result
-    assert len(fake.calls) == config.MAX_CANDIDATES_PER_CALL == 4
+    assert len(fake.calls) == config.MAX_CANDIDATES_PER_CALL == 6
 
 
 def test_generic_error_logs_diagnostics_and_names_class(capsys):
@@ -329,5 +335,5 @@ def test_all_transient_failures_capped_and_friendly():
         behaviour={name: DeadlineExceeded("504") for name, _ in listed},
     )
     result = config.generate_text("hi", genai=fake)
-    assert len(fake.calls) == config.MAX_CANDIDATES_PER_CALL == 4
+    assert len(fake.calls) == config.MAX_CANDIDATES_PER_CALL == 6
     assert "timed out" in result or "unavailable" in result
