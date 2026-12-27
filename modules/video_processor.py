@@ -1,75 +1,42 @@
-import os
-import cv2
-import tempfile
-from pytube import YouTube
-from youtube_transcript_api import YouTubeTranscriptApi
-from youtube_transcript_api import YouTubeTranscriptApi, TranscriptsDisabled, NoTranscriptFound
-from youtube_transcript_api.formatters import TextFormatter
+"""YouTube transcript extraction for YouTube Brain (no pytube/opencv)."""
+
+import re
 
 
-from PIL import Image
-from typing import List
+def extract_youtube_video_id(url):
+    if not url:
+        return None
+    match = re.search(
+        r"(?:youtube\.com/watch\?[^#]*v=|youtu\.be/|youtube\.com/shorts/|youtube\.com/embed/)([A-Za-z0-9_-]{6,})",
+        url,
+    )
+    return match.group(1) if match else None
 
-# Configure Gemini API
-from modules.config import MISSING_KEY_MESSAGE, generate_text, get_google_api_key
 
-def extract_youtube_video_id(url: str) -> str:
-    if "watch?v=" in url:
-        return url.split("watch?v=")[-1].split("&")[0]
-    elif "youtu.be/" in url:
-        return url.split("youtu.be/")[-1].split("?")[0]
-    return None
 def get_youtube_transcript(youtube_url):
+    video_id = extract_youtube_video_id(youtube_url)
+    if not video_id:
+        return "❌ Could not find a video ID in that URL."
     try:
-        video_id = youtube_url.split("v=")[-1].split("&")[0]
-        # First try English
+        from youtube_transcript_api import YouTubeTranscriptApi
+
         try:
-            transcript = YouTubeTranscriptApi.get_transcript(video_id, languages=['en'])
-        except:
-            # Fallback to first available language
-            available_transcripts = YouTubeTranscriptApi.list_transcripts(video_id)
-            transcript = available_transcripts.find_transcript(['en-US', 'en', 'hi', 'ko', 'es']).fetch()
-        formatter = TextFormatter()
-        return formatter.format_transcript(transcript)
-    
-    except TranscriptsDisabled:
-        return "⚠️ Transcripts are disabled for this video."
-    except NoTranscriptFound:
-        return "⚠️ No transcript found in supported languages."
-    except Exception as e:
-        return f"❌ Error getting transcript: {e}"
+            fetched = YouTubeTranscriptApi().fetch(
+                video_id, languages=["en", "en-US", "hi"]
+            )
+            return " ".join(snippet.text for snippet in fetched)
+        except AttributeError:
+            parts = YouTubeTranscriptApi.get_transcript(
+                video_id, languages=["en", "en-US", "hi"]
+            )
+            return " ".join(part["text"] for part in parts)
+    except Exception as exc:
+        return f"❌ Transcript unavailable ({type(exc).__name__}). The video may have captions disabled."
 
 
-def summarize_transcript_with_gemini(transcript: str) -> str:
+def summarize_transcript_with_gemini(transcript, provider="Gemini"):
+    from modules.tools import youtube_summary
+
     if not transcript:
         return "Transcript is empty or unavailable."
-    
-    if not get_google_api_key():
-        return MISSING_KEY_MESSAGE
-    prompt = f"Summarize the following YouTube transcript for educational purposes:\n\n{transcript}"
-    return generate_text(prompt)
-
-def extract_frames_from_video(file, frame_rate=1) -> List[Image.Image]:
-    frames = []
-    with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as tmp_file:
-        tmp_file.write(file.read())
-        tmp_path = tmp_file.name
-
-    cap = cv2.VideoCapture(tmp_path)
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    frame_interval = int(fps * frame_rate)
-    frame_count = 0
-
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            break
-        if frame_count % frame_interval == 0:
-            rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            image = Image.fromarray(rgb_frame)
-            frames.append(image)
-        frame_count += 1
-
-    cap.release()
-    os.remove(tmp_path)
-    return frames
+    return youtube_summary(transcript, provider)

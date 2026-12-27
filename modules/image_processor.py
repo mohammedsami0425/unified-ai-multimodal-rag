@@ -1,26 +1,24 @@
-# Image analysis with Gemini Vision Pro
-# modules/image_processor.py
-from PIL import Image, UnidentifiedImageError
-import requests
+"""Image loading + analysis (Gemini vision via tools.image_task)."""
+
 from io import BytesIO
 
-from modules.config import MISSING_KEY_MESSAGE, generate_text, get_google_api_key
+import requests
+from PIL import Image, UnidentifiedImageError
 
-def describe_image(image):
-    if not get_google_api_key():
-        return MISSING_KEY_MESSAGE
-    return generate_text(["Describe this image in detail", image])
+from modules import tools
+
+
+def describe_image(image, task="Describe", extra=""):
+    return tools.image_task(image, task, extra)
+
+
 def load_image_from_url(url):
     try:
-        response = requests.get(url)
+        response = requests.get(url, timeout=20)
         response.raise_for_status()
         image = Image.open(BytesIO(response.content))
-        image.verify()  # Validate image
-        image = Image.open(BytesIO(response.content))  # Reopen after verify
-        return image
-    except UnidentifiedImageError:
-        print("Error: Cannot identify image from the URL provided.")
-        return None
-    except Exception as e:
-        print(f"Image loading failed: {e}")
+        image.verify()
+        return Image.open(BytesIO(response.content))
+    except (UnidentifiedImageError, Exception) as exc:
+        print(f"Image loading failed: {type(exc).__name__}")
         return None

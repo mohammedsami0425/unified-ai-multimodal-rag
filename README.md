@@ -1,3 +1,13 @@
+# SAM AI — Personal Multi-Tool AI
+
+Sam's personal AI tool: nine specialist modes in one premium dark navy/yellow Streamlit app, powered by Gemini (runtime-discovered model with fallback + hard timeouts). Optional Groq / OpenRouter engines activate automatically if `GROQ_API_KEY` / `OPENROUTER_API_KEY` are added to Secrets — Gemini alone is enough.
+
+**Tools:** 💬 Smart Chat (memory + streaming display) · 📄 Document Brain (PDF/DOCX/TXT/CSV Q&A with [Chunk n] citations) · 🖼️ Image Lab (describe/OCR/translate/solve/captions) · ▶️ YouTube Brain (transcript summary + Q&A) · 📝 Notes Forge (notes/flashcards/cheat sheets) · 🌐 Translator · 💻 Code Helper · 🎯 Interview Prep (mock Q&A, STAR polish, JD decode) · ✉️ Email & Resume polisher. Session outputs download as markdown.
+
+Live: https://unified-ai-multimodal-rag.streamlit.app/
+
+---
+
 # Unified AI Multi-modal Chatbot
 
 A Streamlit application that lets you chat with content in many formats — **PDF, DOCX and CSV documents, images, and YouTube videos** — powered by Google's **Gemini Flash** models (resolved at runtime from the models your API key can access, with automatic fallback), with multilingual translation, downloadable AI notes, and per-user chat history.

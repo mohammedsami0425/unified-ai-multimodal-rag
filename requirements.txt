@@ -1,12 +1,9 @@
 streamlit
 google-generativeai
 python-dotenv
-langchain-community
 pypdf
 docx2txt
 pillow
 requests
 fpdf2
-pytube
 youtube-transcript-api
-opencv-python-headless

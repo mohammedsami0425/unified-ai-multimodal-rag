@@ -205,3 +205,33 @@ def test_candidates_capped_per_call(monkeypatch):
     result = config.generate_text("hi", genai=fake)
     assert "currently unavailable" in result
     assert len(fake.calls) == config.MAX_CANDIDATES_PER_CALL == 4
+
+
+def test_generic_error_logs_diagnostics_and_names_class(capsys):
+    fake = FakeGenAI(
+        list_error=RuntimeError("no listing"),
+        behaviour={"gemini-2.5-flash": ValueError("blocked response fake-test-key")},
+    )
+    result = config.generate_text("hi", genai=fake)
+    assert "Something went wrong" in result
+    assert "(ValueError)" in result
+    err = capsys.readouterr().err
+    assert "model discovery failed" in err
+    assert "generate_content failed model=gemini-2.5-flash" in err
+    assert "error=ValueError" in err
+    assert "fake-test-key" not in err  # key redacted from logs
+
+
+def test_key_resolved_once_on_calling_thread(monkeypatch):
+    calls = []
+    real = config.get_google_api_key
+
+    def counting():
+        calls.append(1)
+        return real()
+
+    monkeypatch.setattr(config, "get_google_api_key", counting)
+    fake = FakeGenAI(list_error=RuntimeError("no listing"))
+    assert config.generate_text("hi", genai=fake).startswith("reply from")
+    assert len(calls) == 1
+    assert fake.configured_with == "fake-test-key"

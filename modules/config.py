@@ -15,12 +15,34 @@ a static fallback chain before giving up with a friendly error.
 import inspect
 import os
 import re
+import sys
 import threading
 import time
 
 from dotenv import load_dotenv
 
 load_dotenv()
+
+
+def _log_failure(stage, exc, model=None, api_key=None):
+    """Log a failure to stderr for Streamlit Cloud logs.
+
+    Includes stage, model candidate, exception class and message.
+    The API key is never logged: if it (or a key-shaped token) appears
+    inside an exception message it is redacted first.
+    """
+    message = str(exc)
+    if api_key:
+        message = message.replace(str(api_key), "<redacted>")
+    message = re.sub(r"AIza[0-9A-Za-z_\-]{10,}", "<redacted>", message)
+    message = re.sub(r"AQ\.[0-9A-Za-z_\-]{10,}", "<redacted>", message)
+    print(
+        f"[gemini] {stage} failed"
+        + (f" model={model}" if model else "")
+        + f" error={type(exc).__name__}: {message}",
+        file=sys.stderr,
+        flush=True,
+    )
 
 
 def get_google_api_key():
@@ -191,7 +213,7 @@ def _discover_models(genai, timeout=DISCOVERY_TIMEOUT_SECONDS):
     return discovered
 
 
-def get_candidate_models(genai=None, deadline=None):
+def get_candidate_models(genai=None, deadline=None, api_key=None):
     """Ordered model candidates: discovered first, then fallbacks.
 
     Discovery runs once per process and is cached. If listing fails,
@@ -213,9 +235,15 @@ def get_candidate_models(genai=None, deadline=None):
             raise TimeoutError("model discovery skipped: no time budget left")
         if genai is None:
             import google.generativeai as genai
-        genai.configure(api_key=get_google_api_key())
+        # Key is resolved by the caller on the main (Streamlit script)
+        # thread and passed in explicitly; never read st.secrets from
+        # the discovery worker thread.
+        if api_key is None:
+            api_key = get_google_api_key()
+        genai.configure(api_key=api_key)
         candidates = _discover_models(genai, timeout=timeout)
-    except Exception:
+    except Exception as exc:
+        _log_failure("model discovery", exc, api_key=api_key)
         candidates = []
 
     for fallback in FALLBACK_MODELS:
@@ -267,7 +295,10 @@ def friendly_gemini_error(exc):
             "⚠️ The AI service could not process that request. "
             "Try a shorter input or a different file."
         )
-    return "⚠️ Something went wrong while contacting the AI service. Please try again."
+    return (
+        "⚠️ Something went wrong while contacting the AI service "
+        f"({type(exc).__name__}). Please try again."
+    )
 
 
 def _generate_once(genai, name, content, timeout):
@@ -300,14 +331,22 @@ def generate_text(content, genai=None):
     indefinitely on a hung SDK call.
     """
     global _resolved_model
-    if not get_google_api_key():
+    # Resolve the key exactly once, here on the calling (Streamlit
+    # script) thread, and pass it explicitly onwards. Worker threads
+    # spawned for timeouts must never touch st.secrets.
+    api_key = get_google_api_key()
+    if not api_key:
         return MISSING_KEY_MESSAGE
     if genai is None:
         import google.generativeai as genai
-    genai.configure(api_key=get_google_api_key())
+    try:
+        genai.configure(api_key=api_key)
+    except Exception as exc:
+        _log_failure("configure", exc, api_key=api_key)
+        return friendly_gemini_error(exc)
 
     deadline = time.monotonic() + TOTAL_TIMEOUT_SECONDS
-    candidates = get_candidate_models(genai=genai, deadline=deadline)
+    candidates = get_candidate_models(genai=genai, deadline=deadline, api_key=api_key)
     if _resolved_model and _resolved_model in candidates:
         candidates.remove(_resolved_model)
         candidates.insert(0, _resolved_model)
@@ -319,6 +358,7 @@ def generate_text(content, genai=None):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             last_exc = TimeoutError("generate_text timed out")
+            _log_failure("generate_text budget", last_exc, model=name, api_key=api_key)
             break
         timeout = min(GENERATE_TIMEOUT_SECONDS, remaining)
         try:
@@ -326,6 +366,7 @@ def generate_text(content, genai=None):
             _resolved_model = name
             return text
         except Exception as exc:
+            _log_failure("generate_content", exc, model=name, api_key=api_key)
             last_exc = exc
             if _is_not_found(exc):
                 _failed_models.add(name)
@@ -341,7 +382,9 @@ def generate_text(content, genai=None):
             return friendly_gemini_error(exc)
     if last_exc is not None:
         return friendly_gemini_error(last_exc)
-    return friendly_gemini_error(RuntimeError("no model candidates"))
+    exc = RuntimeError("no model candidates")
+    _log_failure("generate_text", exc, api_key=api_key)
+    return friendly_gemini_error(exc)
 
 
 def safe_generate_text(model_or_content, content=None, genai=None):
