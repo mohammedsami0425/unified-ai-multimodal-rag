@@ -13,7 +13,9 @@ from PIL import Image
 from typing import List
 
 # Configure Gemini API
-genai.configure(api_key=os.getenv("GOOGLE_API_KEY"))
+from modules.config import get_google_api_key
+
+genai.configure(api_key=get_google_api_key())
 model = GenerativeModel("gemini-1.5-flash")
 
 def extract_youtube_video_id(url: str) -> str:

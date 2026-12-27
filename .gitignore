@@ -8,3 +8,4 @@ history_*.json
 *.h5
 *.csv
 .DS_Store
+.streamlit/secrets.toml

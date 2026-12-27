@@ -1,13 +1,13 @@
 # Streamlit UI goes here
 import streamlit as st
 from PIL import Image
-import os
 from modules import chatbot, doc_processor, image_processor, video_processor, notes_generator, chat_history
+from modules.config import get_google_api_key
 
 st.set_page_config(page_title="Unified AI Multi-modal Chatbot", layout="wide")
 st.title("📚 Unified AI Multi-modal Chatbot ")
-if not os.getenv("GOOGLE_API_KEY"):
-    st.warning("Gemini API key not found — UI preview only. Add GOOGLE_API_KEY to a .env file to enable AI answers.")
+if not get_google_api_key():
+    st.warning("Gemini API key not found — UI preview only. Add GOOGLE_API_KEY to a .env file (local) or Streamlit Secrets (deployed) to enable AI answers.")
 
 username = st.sidebar.text_input("Enter your name", value="Guest")
 
