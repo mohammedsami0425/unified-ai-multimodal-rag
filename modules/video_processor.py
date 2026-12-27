@@ -13,10 +13,10 @@ from PIL import Image
 from typing import List
 
 # Configure Gemini API
-from modules.config import get_google_api_key
+from modules.config import GEMINI_MODEL, MISSING_KEY_MESSAGE, get_google_api_key, safe_generate_text
 
 genai.configure(api_key=get_google_api_key())
-model = GenerativeModel("gemini-1.5-flash")
+model = GenerativeModel(GEMINI_MODEL)
 
 def extract_youtube_video_id(url: str) -> str:
     if "watch?v=" in url:
@@ -49,12 +49,10 @@ def summarize_transcript_with_gemini(transcript: str) -> str:
     if not transcript:
         return "Transcript is empty or unavailable."
     
+    if not get_google_api_key():
+        return MISSING_KEY_MESSAGE
     prompt = f"Summarize the following YouTube transcript for educational purposes:\n\n{transcript}"
-    try:
-        response = model.generate_content(prompt)
-        return response.text
-    except Exception as e:
-        return f"Error summarizing: {e}"
+    return safe_generate_text(model, prompt)
 
 def extract_frames_from_video(file, frame_rate=1) -> List[Image.Image]:
     frames = []

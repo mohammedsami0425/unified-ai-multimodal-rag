@@ -88,8 +88,8 @@ with tab2:
             query = st.text_input("Ask a question about the video:")
             if query:
                 prompt = f"Answer this question based on the following transcript:\n\nTranscript: {transcript}\n\nQuestion: {query}"
-                answer = video_processor.model.generate_content(prompt)
-                st.write("🤖", answer.text)
+                answer = chatbot.get_gemini_reply(prompt)
+                st.write("🤖", answer)
 
         else:
             st.error(transcript)
