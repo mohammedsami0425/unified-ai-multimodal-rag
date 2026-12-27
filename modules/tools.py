@@ -143,3 +143,73 @@ def polisher(text, kind="Email", tone="Professional", provider="Gemini"):
         f"{text}"
     )
     return generate(prompt, provider, mode="fast")
+
+
+# ---------- SCM-dedicated tools ----------
+SCM_PERSONA = (
+    "You are SAM SCM — a supply chain management expert built for Sam, "
+    "an operations professional moving into SCM (India now, Poland/EU next). "
+    "Deep expertise: inventory, procurement, logistics, warehousing, "
+    "demand planning & S&OP, Incoterms 2020, HS codes/customs, SAP MM/SD, "
+    "Poland/EU logistics. Answer like a senior SCM practitioner: concrete, "
+    "numbers and formulas where relevant, real-world trade-offs, markdown "
+    "with clear headings. If unsure of a regulation/rate, say so — never "
+    "invent customs duty rates or legal rules."
+)
+
+SCM_CHAT_PERSONA = (
+    "You are SAM SCM, Sam's supply chain expert (inventory, procurement, "
+    "logistics, warehousing, S&OP, Incoterms, SAP MM/SD, Poland/EU). "
+    "Practical, numeric where it helps, no fluff. Markdown when useful."
+)
+
+
+def scm_chat_stream(history, question, provider="Gemini", topic=""):
+    convo = "\n".join(
+        f"{'Sam' if m['role'] == 'user' else 'AI'}: {m['content'][:600]}"
+        for m in history[-6:]
+    )
+    topic_line = f" Focus topic: {topic}." if topic else ""
+    prompt = f"{SCM_CHAT_PERSONA}{topic_line}\n\n"
+    if convo:
+        prompt += f"{convo}\nSam: {question}\nAI:"
+    else:
+        prompt += f"Sam: {question}\nAI:"
+    yield from generate_stream(prompt, provider, mode="fast")
+
+
+def scm_interview(role, content, mode="Mock Q&A", provider="Gemini"):
+    modes = {
+        "Mock Q&A": "Ask ONE realistic SCM interview question for this role, then a model answer (STAR where behavioural), then what the interviewer is really testing, then a 30-second spoken version.",
+        "Answer polish": "Polish Sam's SCM answer: truthful, structured, metric-led, under 90 seconds spoken. Before/after + 3 fixes.",
+        "Rapid fire": "10 rapid-fire SCM questions for this role with one-line model answers (formulas/terms exact).",
+        "JD decode": "Decode this SCM JD: real must-haves, tools (SAP/Excel/WMS), likely questions, and how Sam (ops/support + SCM) pitches himself honestly.",
+        "Case round": "Give one SCM case (inventory/logistics numbers), let the structure be: clarify, calculate, decide. Show worked solution with formulas after the case.",
+    }
+    prompt = (f"{SCM_PERSONA}\n\nTarget role: {role}\n"
+              f"{modes.get(mode, modes['Mock Q&A'])}\n\nInput:\n{content}")
+    return generate(prompt, provider, mode="quality")
+
+
+def scm_notes(topic, style="Structured notes", provider="Gemini"):
+    return notes_forge(f"Supply chain topic: {topic}", style, provider)
+
+
+def scm_polisher(text, kind="Email", tone="Professional", provider="Gemini"):
+    prompt = (
+        f"{SCM_PERSONA}\n\nPolish this SCM {kind.lower()} in a {tone.lower()} tone. "
+        "Use correct SCM terminology (PO, GRN, lead time, OTIF...), keep every "
+        "fact/number true, invent nothing. Polished version first, then "
+        f"'What changed' list.\n\n{text}"
+    )
+    return generate(prompt, provider, mode="fast")
+
+
+def explain_calculation(calc_name, inputs, results, provider="Gemini"):
+    """AI narration of a calculator result (optional, quota-using)."""
+    prompt = (
+        f"{SCM_PERSONA}\n\nExplain this {calc_name} result for Sam in plain "
+        f"words: what it means, whether it looks healthy, one practical "
+        f"next action. Inputs: {inputs}. Results: {results}. Keep it short."
+    )
+    return generate(prompt, provider, mode="fast")

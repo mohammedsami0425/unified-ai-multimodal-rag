@@ -1,8 +1,8 @@
-# SAM AI — Personal Multi-Tool AI
+# SAM SCM — Dedicated Supply Chain AI Bot
 
-Sam's personal AI tool: nine specialist modes in one premium dark navy/yellow Streamlit app, speed-first: if `GROQ_API_KEY` is added to Secrets, Groq becomes the default engine (llama-3.1-8b-instant for chat, llama-3.3-70b-versatile for quality modes, both configurable) with real token streaming; Gemini is the vision engine and fallback (runtime-discovered flash-lite-first for chat / newest Flash for quality, per-model quota fall-through — free-tier quota is per model, so a 429 moves to the next candidate — plus hard timeouts and background discovery warm-up). OpenRouter also activates if `OPENROUTER_API_KEY` is added. Gemini alone is enough.
+Sam's supply-chain-only AI: a cozy cream/amber/deep-teal Streamlit app (deliberately unlike generic dark AI dashboards) with clear top + sidebar navigation. **Calculators, Incoterms and the Polish trainer are pure local maths/data — they work with zero API quota.** AI tools stream via Groq if `GROQ_API_KEY` is in Secrets (default fastest engine), else Gemini with runtime model discovery and per-model quota fall-through; OpenRouter optional.
 
-**Tools:** 💬 Smart Chat (memory + real token streaming) · 📄 Document Brain (PDF/DOCX/TXT/CSV Q&A with [Chunk n] citations) · 🖼️ Image Lab (describe/OCR/translate/solve/captions) · ▶️ YouTube Brain (transcript summary + Q&A) · 📝 Notes Forge (notes/flashcards/cheat sheets) · 🌐 Translator · 💻 Code Helper · 🎯 Interview Prep (mock Q&A, STAR polish, JD decode) · ✉️ Email & Resume polisher. Session outputs download as markdown.
+**Tools:** 💬 SCM Chat (inventory, procurement, logistics, warehousing, S&OP, Incoterms, HS codes, SAP MM/SD, Poland/EU) · 🧮 Inventory Calculators (EOQ + cost curve, safety stock, reorder point, days of supply/turns, ABC, landed cost, fill rate/OTIF — real formulas) · 🚢 Incoterms Explorer (2020 rules, compare who pays / who risks) · 🇵🇱 Polish SCM Trainer (30 terms, pronunciation, quiz) · 📄 Document Brain (PO/SOP/contract Q&A with citations) · 📝 Notes Forge · 🎯 SCM Interview Prep (mock, cases, JD decode) · ✉️ Email & Resume polisher · ▶️ YouTube Brain · 🖼️ Image Lab.
 
 Live: https://unified-ai-multimodal-rag.streamlit.app/
 
